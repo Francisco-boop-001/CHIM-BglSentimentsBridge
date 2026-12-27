@@ -2,8 +2,8 @@
     "$schema": "https://raw.githubusercontent.com/Dwemer-Dynamics/CHIM/dev/client/docs/plugins/plugin.schema.json",
     "id": "bgl-sentiments-bridge",
     "name": "BGL Sentiments Bridge",
-    "version": "0.1.0",
-    "description": "Injects an NPC's live CHIM 4 17-dimension Sentiments (NPC-to-player and top NPC-to-NPC ties) into Background Life thought and conversation prompts.",
+    "version": "0.1.1",
+    "description": "Feeds an NPC's live 17-dimension Sentiments (toward the player and other NPCs) into Background Life thoughts and conversations, so offscreen life remembers what live dialogue felt. Pure PHP, no ESP.",
     "authors": [
         {
             "name": "Francisco-boop-001"
