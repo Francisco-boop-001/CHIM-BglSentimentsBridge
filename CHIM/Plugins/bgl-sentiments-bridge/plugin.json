@@ -1,0 +1,67 @@
+{
+    "$schema": "https://raw.githubusercontent.com/Dwemer-Dynamics/CHIM/dev/client/docs/plugins/plugin.schema.json",
+    "id": "bgl-sentiments-bridge",
+    "name": "BGL Sentiments Bridge",
+    "version": "0.1.0",
+    "description": "Injects an NPC's live CHIM 4 17-dimension Sentiments (NPC-to-player and top NPC-to-NPC ties) into Background Life thought and conversation prompts.",
+    "authors": [
+        {
+            "name": "Francisco-boop-001"
+        }
+    ],
+    "license": "MIT",
+    "homepage": "https://github.com/Francisco-boop-001/CHIM-BglSentimentsBridge",
+    "api": "^1.0.0",
+    "entry": "BglSentimentsBridge\\BglSentimentsBridgePlugin",
+    "autoload": {
+        "psr-4": {
+            "BglSentimentsBridge\\": "src/"
+        }
+    },
+    "hooks": [
+        "dialogue.context.sections",
+        "dialogue.prompt.messages"
+    ],
+    "settings": {
+        "enabled": {
+            "type": "boolean",
+            "default": true,
+            "label": "Enable BGL Sentiments Bridge",
+            "group": "Background Life"
+        },
+        "include_in_bgl_thought": {
+            "type": "boolean",
+            "default": true,
+            "label": "Inject Into BGL Thoughts",
+            "group": "Background Life"
+        },
+        "include_in_bgl_conversation": {
+            "type": "boolean",
+            "default": true,
+            "label": "Inject Into BGL Conversations",
+            "group": "Background Life"
+        },
+        "include_npc_sentiments": {
+            "type": "boolean",
+            "default": true,
+            "label": "Include NPC-To-NPC Sentiments",
+            "group": "NPC Sentiments"
+        },
+        "max_npc_targets": {
+            "type": "integer",
+            "default": 4,
+            "min": 0,
+            "max": 8,
+            "label": "Max NPC Targets Per Prompt",
+            "group": "NPC Sentiments"
+        },
+        "min_npc_feeling": {
+            "type": "integer",
+            "default": 25,
+            "min": 15,
+            "max": 80,
+            "label": "Minimum NPC Feeling Strength",
+            "group": "NPC Sentiments"
+        }
+    }
+}
