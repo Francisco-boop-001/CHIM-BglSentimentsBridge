@@ -2,7 +2,7 @@
     "$schema": "https://raw.githubusercontent.com/Dwemer-Dynamics/CHIM/dev/client/docs/plugins/plugin.schema.json",
     "id": "bgl-sentiments-bridge",
     "name": "BGL Sentiments Bridge",
-    "version": "0.3.1",
+    "version": "0.3.2",
     "description": "Feeds an NPC's live 17-dimension Sentiments (toward the player and present or strongest NPCs) into live dialogue and Background Life prompts, and includes a deselectable background worker that evolves NPC-to-NPC sentiments inside core_npc_sentiment_snapshot without patching CHIM 4 core. Pure PHP, no ESP.",
     "authors": [
         {
@@ -11,6 +11,7 @@
     ],
     "license": "MIT",
     "homepage": "https://github.com/Francisco-boop-001/CHIM-BglSentimentsBridge",
+    "image": "assets/cover.png",
     "api": "^1.0.0",
     "entry": "BglSentimentsBridge\\BglSentimentsBridgePlugin",
     "autoload": {
