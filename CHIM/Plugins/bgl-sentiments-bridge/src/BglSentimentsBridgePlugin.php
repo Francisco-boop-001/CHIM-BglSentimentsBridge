@@ -100,6 +100,7 @@ final class BglSentimentsBridgePlugin implements PluginInterface
             fn (PromptMessagesPayload $payload): PromptMessagesPayload => $this->onPromptMessages($context, $payload),
             turnKinds: [TurnKind::BGL_CONVERSATION],
         );
+        $registrar->worker(new NpcSentimentEvolutionWorker($context));
     }
 
     /**

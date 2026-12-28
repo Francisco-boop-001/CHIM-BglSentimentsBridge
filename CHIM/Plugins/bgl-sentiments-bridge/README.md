@@ -2,25 +2,31 @@
 
 *Because neither Background Life nor live dialogue should forget how an NPC actually feels.*
 
-**CHIM 4 Plugin API `1.0.0` · v0.2.2 · Pure PHP, no ESP, no Papyrus.**
+**CHIM 4 Plugin API `1.0.0` · v0.3.0 · Pure PHP, no ESP, no Papyrus.**
 
-CHIM 4 tracks 17 dimensions of feelings during live dialogue, group willingness, and dynamic biography updates. Stock CHIM 4 core only injects NPC-to-player sentiments on `TurnKind::PLAYER`, and never injects NPC-to-NPC sentiments or feelings on `rechat`, `bored`, `event_comment`, `companion`, `plugin_turn`, or Background Life. This plugin bridges that gap without patching `/opt/chim` core PHP.
+CHIM 4 tracks 17 dimensions of feelings during live dialogue, group willingness, and dynamic biography updates. Stock CHIM 4 core only injects NPC-to-player sentiments on `standard` `TurnKind::PLAYER` turns, and its Phase 1 worker only evolves `target_kind = 'player'` rows. This plugin bridges both gaps — prompt injection **and** deselectable live NPC-to-NPC sentiment evolution — without patching `/opt/chim` core PHP or adding custom database tables.
 
 ## What it does
+### Prompt injection (`dialogue.context.sections` & `dialogue.prompt.messages`)
 - **Player dialogue (`player`):** adds a `<sentiments_bridge>` section via `dialogue.context.sections` containing **NPC-to-NPC sentiments only** on normal `standard` turns (never duplicating core's NPC-to-player block). On `continue`, observation, and book turns — where CHIM 4 core skips NPC-to-player sentiment (`$bookContext === null && $observation === null`) — queries `core_dialogue_request` by `chain_id` (fail-safe to `false`) and re-injects NPC-to-player sentiment when `include_player_in_unprompted_and_rechat` is enabled. Returns the payload unchanged when neither applies.
 - **NPC Rechat (`rechat`):** adds `<sentiments_bridge>` with NPC-to-player sentiment (when enabled) plus present NPC-to-NPC ties, prioritizing the active speaker first.
 - **Bored, event, companion, and plugin turns (`bored`, `event_comment`, `companion`, `plugin_turn`):** adds `<sentiments_bridge>` with NPC-to-player sentiment (when enabled) plus present NPC-to-NPC ties when `nearbyActors`/`party` data is provided (on `companion` turns with empty sections, injects NPC-to-player only when `nearby_only_in_dialogue` is enabled).
 - **Background Life thoughts (`bgl_thought`):** adds a `<bgl_sentiments>` section carrying the NPC's live player sentiment block (`SentimentManager::promptBlock()`) plus its strongest non-neutral NPC-to-NPC ties (`NpcSentimentDAO::latestTowardNpcs()`).
 - **Background Life conversations (`bgl_conversation`):** captures turn metadata on `dialogue.context.sections` and consumes it on `dialogue.prompt.messages` (strictly scoped to `bgl_conversation`, so foreground private thoughts are never wiped), reads the partner's name from the `# <Name>` user message, puts the NPC's feelings toward that partner first, and splices one `system` note before the final message.
-- **Live fade reading:** computes live vector and labels from `state['anchor']` via `SentimentEngine::vectorAt()` and `SentimentEngine::labelsAt()` at `max($gamets, $row['cursor_gamets'])`, falling back to stored top-level `vector`/`labels` only when `state['anchor']` is absent.
-- **Present-actor filtering & lean prompts:** on live dialogue turns with `nearby_only_in_dialogue` enabled (default `true`), filters NPC-to-NPC rows to non-creature actors present in speaker / `nearbyActors` / `party`. Caps output at 6 lines total, prioritizes high-salience relationship labels (romantic, hostile, betrayal, rivalry) then strength (up to 6 labels per NPC), honors CHIM 4's `sentiments.prompt_feelings` setting (up to 17, fallback 8), and omits raw database IDs.
+- **Live fade & lean prompts:** computes live vector and labels from `state['anchor']` via `SentimentEngine::vectorAt()` / `labelsAt()`, filters live dialogue NPC-to-NPC rows to non-creature present actors when `nearby_only_in_dialogue` is enabled, prioritizes high-salience relationship labels (romantic, hostile, betrayal, rivalry) then strength (up to 6 labels per NPC), honors CHIM 4's `sentiments.prompt_feelings` setting (up to 17, fallback 8), caps output at 6 lines total, and omits raw database IDs.
 - **Explicit `TurnKind` opt-in & exclusions:** registers `dialogue.context.sections` explicitly for `player`, `rechat`, `bored`, `event_comment`, `companion`, `plugin_turn`, `bgl_thought`, and `bgl_conversation`. Skips `narrator`, `director`, `bark`, `greeting`, `quest_comment`, `memory_summary`, and `profile_update`.
-- **Fails quiet:** guards direct calls to CHIM 4's Sentiment classes with `class_exists()` and `try / catch (Throwable)` so an upstream refactor never breaks dialogue or disables the plugin.
+
+### Deselectable NPC-to-NPC sentiment evolution (`bgl-sentiments-bridge:npc-sentiments`)
+- **Native CHIM 4 worker (`interval_seconds: 60`):** evolves directed `target_kind = 'npc'` pairs in `core_npc_sentiment_snapshot` for active or BGL-enabled NPCs with `sentiments.enabled = true`.
+- **Reuses CHIM 4 core untouched:** uses `SentimentEngine`, `SentimentEvaluator` (sharing `SentimentDecisionCacheDAO` and CHIM's global `sentiments.requests_per_hour` budget), `SentimentSources::chainInput()`, `NpcSentiment::append()` (retaining `KEEP = 50` and automatic save-load rewind via cursor foreign keys), and `Playthrough::captureWorkerControl()` / `withCurrentWorkerCapture()`.
+- **Sources:** `dialogue`, `menu_dialogue`, `bgl.conversation` (with `SETTLE_SECONDS = 30`), `bgl.thought` & written `core_npc_diary` entries (whole-word target matcher that skips generic titles like `General` / `Legate` / `Jarl`), `npc.action` `combat_start`, and trade/gold `items_transferred`.
+- **One-click deselectable for future CHIM core Phase 2:** flip `evolve_npc_sentiments` to `false` in **Server Plugins** (or via `bin/plugins.php settings bgl-sentiments-bridge evolve_npc_sentiments=false`) to disable the worker completely while keeping prompt injection active. Zero custom tables or schema changes — CHIM core can pick up directly from the latest `core_npc_sentiment_snapshot` cursor with zero migration.
+- **Fails quiet:** guards hook and DB calls with `class_exists()` and `try / catch (Throwable)`, and records only exception class names in `core_worker_unit`.
 
 ## What it does not do
-- It does not edit `/opt/chim` core PHP, add an ESP/ESL, or ship Papyrus scripts.
-- It does not modify, decay, seed, or recalculate sentiment rows.
-- It supplies context, not mind control. A language model may still choose how heavily to lean on those feelings — or ignore them entirely when busy being a model.
+- It does not edit `/opt/chim` core PHP, add custom DB tables, add an ESP/ESL, or ship Papyrus scripts.
+- It does not modify or delete existing player sentiment rows (`target_kind = 'player'`).
+- It supplies context, not mind control. A language model may still choose how heavily to lean on those feelings.
 - It is not a Legacy CHIM 3 plugin and does not integrate with the legacy PRISMA/Department suite.
 
 ## Settings (CHIM 4 UI → Server Plugins)
@@ -38,25 +44,39 @@ CHIM 4 tracks 17 dimensions of feelings during live dialogue, group willingness,
 | `include_npc_sentiments` | NPC Sentiments | `boolean` | `true` | — | Include NPC-To-NPC Sentiments |
 | `max_npc_targets` | NPC Sentiments | `integer` | `4` | `0..8` | Max NPC Targets Per Prompt |
 | `min_npc_feeling` | NPC Sentiments | `integer` | `25` | `15..80` | Minimum NPC Feeling Strength |
+| `evolve_npc_sentiments` | NPC Sentiment Evolution | `boolean` | `true` | — | Evolve NPC-To-NPC Sentiments |
+| `evolve_unseeded_npc_pairs` | NPC Sentiment Evolution | `boolean` | `true` | — | Learn New Unseeded NPC Pairs |
+| `evolve_from_reflections` | NPC Sentiment Evolution | `boolean` | `true` | — | Learn From BGL Thoughts & Diaries |
+| `max_pairs_per_run` | NPC Sentiment Evolution | `integer` | `6` | `1..20` | Max NPC Pairs Per Worker Run |
+| `max_evaluations_per_pair` | NPC Sentiment Evolution | `integer` | `5` | `1..20` | Max Evaluations Per Pair Per Pass |
 
 ## Install
-1. Download `Chim4BglSentimentsBridge-v0.2.2.zip` from [GitHub Releases](https://github.com/Francisco-boop-001/CHIM-BglSentimentsBridge/releases/latest) (GitHub's autogenerated `Source code` archives are not installers).
-2. Install as a regular mod in MO2 or Vortex (`Data/CHIM/Plugins/bgl-sentiments-bridge/`). There is no `.esp` to enable.
-3. Launch Skyrim with CHIM 4 so `chim.dll` syncs the plugin to the server.
+1. Download `Chim4BglSentimentsBridge-v0.3.0.zip` from [GitHub Releases](https://github.com/Francisco-boop-001/CHIM-BglSentimentsBridge/releases/latest) (GitHub's autogenerated `Source code` archives are not installers).
+2. Install as a regular mod in MO2 or Vortex. There is no `.esp` to enable.
+3. Launch Skyrim with CHIM 4 so `chim.dll` syncs `Data/CHIM/Plugins/bgl-sentiments-bridge/` to the server.
 4. Open CHIM 4's **Server Plugins** UI and enable **BGL Sentiments Bridge**. CHIM's Server Plugins list is the completion check; MO2's checkbox is not.
 
 For optional local dev linking on WSL (instead of mod-folder sync), run as `www-data` (never `root`):
 ```bash
-wsl -d DwemerAI4Skyrim3 -u www-data --exec /usr/bin/php /opt/chim/bin/plugins.php link /mnt/k/SkyrimSafeWorkspace/tools/chim4-plugins/bgl-sentiments-bridge
-wsl -d DwemerAI4Skyrim3 -u www-data --exec /usr/bin/php /opt/chim/bin/plugins.php enable bgl-sentiments-bridge
+wsl -d DwemerAI4Skyrim3 -u www-data --exec /usr/bin/php /opt/chim/bin/plugins.php link /home/dwemer/chim-plugins/bgl-sentiments-bridge
+wsl -d DwemerAI4Skyrim3 -u www-data --exec /usr/bin/php /opt/chim/bin/plugins.php rebuild
 wsl -d DwemerAI4Skyrim3 -u www-data --exec /usr/bin/php /opt/chim/bin/plugins.php list
 ```
 
 ## Verification and limits
-- **v0.2.2 static & live `PluginHost::shared()` checks (as `www-data`, read-only DB):**
-  - `php -l` on `/home/dwemer/chim-plugins/bgl-sentiments-bridge/src/BglSentimentsBridgePlugin.php`: zero syntax errors.
-  - `bin/plugins.php pack /home/dwemer/chim-plugins/bgl-sentiments-bridge`: valid manifest, schema, hooks, and Title Case labels with zero warnings.
+- **v0.3.0 static, unit, and live worker checks (as `www-data`):**
+  - `php -l` on all 3 PHP files (`BglSentimentsBridgePlugin.php`, `NpcPairSources.php`, `NpcSentimentEvolutionWorker.php`): zero syntax errors.
+  - `bin/plugins.php pack /home/dwemer/chim-plugins/bgl-sentiments-bridge`: exit `0`, `"warnings": []`.
   - `diff -rq` `/home/dwemer/chim-plugins/bgl-sentiments-bridge` vs `/mnt/k/SkyrimSafeWorkspace/tools/chim4-plugins/bgl-sentiments-bridge`: `exit 0` (byte-for-byte identical).
-  - Live `PluginHost::shared()` harness (`test_v022.php`): **18 passed, 0 failed** — `continue` request `#13` injects both Twilla→Hawke (`Deeply in Love (Lover)`, `Shared Intimacy`) and Twilla→Bruce (`Nemesis`, `Bitter Enemy`), warm latency `15.98 ms` (cold first call `55.75 ms`); `standard` request `#7` omits `Hawke` (`11.27 ms`, zero duplication); solo `continue` `#13` still injects Twilla→Hawke; `evaluateCoreSkippedPlayerRow()` handles `null`, empty, JSON `'null'`, `'{}'`, `'[]'`, `continue`, observation, and book JSON; `include_player_in_unprompted_and_rechat = false` suppresses `Hawke` while keeping `Bruce`.
-  - Regression harness (`test_v021.php`): **68 passed, 0 failed** (covering hook registration & excluded turn kinds, `PLAYER` NPC-only injection, salience-ordered labels preserving `Beloved (Lover)` / `Deep Romantic Attachment` on Bruce→Twilla and `Infatuation (Crush)` / `Romantic Interest (Lover)` / `Competitive Rival (Rival)` on Tullius→Rikke, honoring `sentiments.prompt_feelings = 10` to surface `fear 45/100` and `jealousy 35/100`, `RECHAT` speaker priority, `BORED` present-actor filtering, `COMPANION`/`EVENT_COMMENT`/`PLUGIN_TURN`, `state['anchor']` live fade, `BGL_THOUGHT`/`BGL_CONVERSATION`, and global disable).
-- **Not yet verified:** in-game LLM dialogue behavior on `continue`/observation/book turns and MO2/`chim.dll` sync remain unverified until tested in game.
+  - Offline unit harness (`test_v030.php`): **36 passed, 0 failed** (dialogue chains `7→10` & `10→7`, `bgl.conversation` context, title-stopword whole-word matcher, `bgl.thought`/diary reflections & `evolve_from_reflections=false`, `SETTLE_SECONDS=30` & non-blocking unrelated chains, `combat_start` & trade/gold `items_transferred`, instant `idle/disabled` deselectability for both `evolve_npc_sentiments=false` and `enabled=false`, and signed 32-bit `lockId()`).
+  - Live `PluginHost::shared()` harness (`test_v022.php`): **18 passed, 0 failed**.
+  - Verified manual DB backup (`20261228T115938Z-manual-12335e72`, 52.9 MB) before live worker execution.
+  - Live worker registered as `bgl-sentiments-bridge:npc-sentiments` and evolved **6 directed NPC→NPC pairs** with **0 failures** (`core_worker_unit` empty, 7 requests spent out of 200/hr budget, `units_pending: 0` afterward):
+    - Twilla Thistlewink → Bruce Wayne (`cursor_event_id = 348`, `evaluations = 1`): `resentment 90, contempt 85, distrust 71, hate 54` (`Nemesis`, `Bitter Enemy`).
+    - Bruce Wayne → Twilla Thistlewink (`cursor_event_id = 348`, `evaluations = 1`): `affection 95, love 89, desire 86, loyalty 86, trust 81, fear 43` (`Deep Romantic Attachment`, `Beloved`).
+    - Aela the Huntress → Uthgerd the Unbroken (`cursor_event_id = 261`, `cursor_diary_id = 3507`, `evaluations = 1`).
+    - Uthgerd the Unbroken → Hulda (`cursor_event_id = 265`, `cursor_diary_id = 3518`, `evaluations = 2`, `Shared Intimacy`).
+    - Legate Rikke → General Tullius (`cursor_event_id = 259`, `cursor_diary_id = 3516`, `evaluations = 1`, `Colleague`, `Professional`).
+    - Lidia Sobieska → Kyo (`cursor_event_id = 262`, `cursor_diary_id = 3517`, `evaluations = 1`).
+  - Live deselectability toggle verified: `evolve_npc_sentiments=false` → `--check` returns `units_pending: 0` (exit `0`), restored to `true`.
+- **Not yet verified:** in-game LLM dialogue reacting to the newly evolved NPC→NPC values, unseeded-pair creation in live play, and MO2/`chim.dll` sync.

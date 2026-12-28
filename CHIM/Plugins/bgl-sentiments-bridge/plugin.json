@@ -2,8 +2,8 @@
     "$schema": "https://raw.githubusercontent.com/Dwemer-Dynamics/CHIM/dev/client/docs/plugins/plugin.schema.json",
     "id": "bgl-sentiments-bridge",
     "name": "BGL Sentiments Bridge",
-    "version": "0.2.2",
-    "description": "Feeds an NPC's live 17-dimension Sentiments (toward the player and present or strongest NPCs) into live dialogue (player NPC-to-NPC only, rechat, bored, event_comment, companion, plugin_turn) and Background Life thoughts and conversations without patching CHIM 4 core. Pure PHP, no ESP.",
+    "version": "0.3.0",
+    "description": "Feeds an NPC's live 17-dimension Sentiments (toward the player and present or strongest NPCs) into live dialogue and Background Life prompts, and includes a deselectable background worker that evolves NPC-to-NPC sentiments inside core_npc_sentiment_snapshot without patching CHIM 4 core. Pure PHP, no ESP.",
     "authors": [
         {
             "name": "Francisco-boop-001"
@@ -22,6 +22,11 @@
         "dialogue.context.sections",
         "dialogue.prompt.messages"
     ],
+    "workers": {
+        "npc-sentiments": {
+            "interval_seconds": 60
+        }
+    },
     "settings": {
         "enabled": {
             "type": "boolean",
@@ -98,6 +103,40 @@
             "max": 80,
             "label": "Minimum NPC Feeling Strength",
             "group": "NPC Sentiments"
+        },
+        "evolve_npc_sentiments": {
+            "type": "boolean",
+            "default": true,
+            "label": "Evolve NPC-To-NPC Sentiments",
+            "group": "NPC Sentiment Evolution"
+        },
+        "evolve_unseeded_npc_pairs": {
+            "type": "boolean",
+            "default": true,
+            "label": "Learn New Unseeded NPC Pairs",
+            "group": "NPC Sentiment Evolution"
+        },
+        "evolve_from_reflections": {
+            "type": "boolean",
+            "default": true,
+            "label": "Learn From BGL Thoughts & Diaries",
+            "group": "NPC Sentiment Evolution"
+        },
+        "max_pairs_per_run": {
+            "type": "integer",
+            "default": 6,
+            "min": 1,
+            "max": 20,
+            "label": "Max NPC Pairs Per Worker Run",
+            "group": "NPC Sentiment Evolution"
+        },
+        "max_evaluations_per_pair": {
+            "type": "integer",
+            "default": 5,
+            "min": 1,
+            "max": 20,
+            "label": "Max Evaluations Per Pair Per Pass",
+            "group": "NPC Sentiment Evolution"
         }
     }
 }
