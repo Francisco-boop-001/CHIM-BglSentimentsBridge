@@ -242,7 +242,12 @@ final class NpcPairSources
      */
     private function kindOf(array $row): string
     {
-        return match ($row['event_type'] ?? null) {
+        $eventType = is_string($row['event_type'] ?? null) ? $row['event_type'] : '';
+        if (str_starts_with($eventType, 'plugin.mind-poisoning.')) {
+            return 'skip';
+        }
+
+        return match ($eventType) {
             'dialogue', 'menu_dialogue', 'bgl.conversation' => 'line',
             'bgl.thought' => 'thought',
             'npc.action' => match ($row['payload']['action'] ?? null) {

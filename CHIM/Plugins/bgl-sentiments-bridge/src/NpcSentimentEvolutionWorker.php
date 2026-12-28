@@ -144,8 +144,7 @@ final class NpcSentimentEvolutionWorker implements WorkerInterface
             $sourceId = $pair['source_id'];
             $targetId = $pair['target_id'];
             $unitKey = "{$sourceId}:{$targetId}";
-            $lockInt = self::lockId($sourceId, $targetId);
-            if (in_array($unitKey, $waiting, true) || !WorkerUnit::tryLock(self::UNIT_NAMESPACE, $lockInt)) {
+            if (in_array($unitKey, $waiting, true) || !WorkerUnit::tryLock(SentimentWorker::NAME, $sourceId)) {
                 $report->unitsSkipped++;
                 continue;
             }
@@ -166,7 +165,7 @@ final class NpcSentimentEvolutionWorker implements WorkerInterface
                 WorkerUnit::recordFailure(self::UNIT_NAMESPACE, $unitKey, $exception::class);
                 $report->addFailure("pair {$unitKey}", $exception::class);
             } finally {
-                WorkerUnit::unlock(self::UNIT_NAMESPACE, $lockInt);
+                WorkerUnit::unlock(SentimentWorker::NAME, $sourceId);
             }
         }
 
@@ -230,6 +229,13 @@ final class NpcSentimentEvolutionWorker implements WorkerInterface
             $targetName,
             $pairLimit
         );
+
+        $state['bsb_evaluated'] = true;
+        foreach (['mp_applied_ids', 'mp_applied_deltas'] as $metaKey) {
+            if (array_key_exists($metaKey, $input['state']) && !array_key_exists($metaKey, $state)) {
+                $state[$metaKey] = $input['state'][$metaKey];
+            }
+        }
 
         $snapshot = SentimentWorker::snapshotOf($playthroughId, $sourceId, $state, $parameters);
         $snapshot['target_character_id'] = $targetId;

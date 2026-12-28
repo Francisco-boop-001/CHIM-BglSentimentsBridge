@@ -2,7 +2,7 @@
 
 *Because neither Background Life nor live dialogue should forget how an NPC actually feels.*
 
-**CHIM 4 Plugin API `1.0.0` · v0.3.0 · Pure PHP, no ESP, no Papyrus.**
+**CHIM 4 Plugin API `1.0.0` · v0.3.1 · Pure PHP, no ESP, no Papyrus.**
 
 CHIM 4 tracks 17 dimensions of feelings during live dialogue, group willingness, and dynamic biography updates. Stock CHIM 4 core only injects NPC-to-player sentiments on `standard` `TurnKind::PLAYER` turns, and its Phase 1 worker only evolves `target_kind = 'player'` rows. This plugin bridges both gaps — prompt injection **and** deselectable live NPC-to-NPC sentiment evolution — without patching `/opt/chim` core PHP or adding custom database tables.
 
@@ -21,6 +21,7 @@ CHIM 4 tracks 17 dimensions of feelings during live dialogue, group willingness,
 - **Reuses CHIM 4 core untouched:** uses `SentimentEngine`, `SentimentEvaluator` (sharing `SentimentDecisionCacheDAO` and CHIM's global `sentiments.requests_per_hour` budget), `SentimentSources::chainInput()`, `NpcSentiment::append()` (retaining `KEEP = 50` and automatic save-load rewind via cursor foreign keys), and `Playthrough::captureWorkerControl()` / `withCurrentWorkerCapture()`.
 - **Sources:** `dialogue`, `menu_dialogue`, `bgl.conversation` (with `SETTLE_SECONDS = 30`), `bgl.thought` & written `core_npc_diary` entries (whole-word target matcher that skips generic titles like `General` / `Legate` / `Jarl`), `npc.action` `combat_start`, and trade/gold `items_transferred`.
 - **One-click deselectable for future CHIM core Phase 2:** flip `evolve_npc_sentiments` to `false` in **Server Plugins** (or via `bin/plugins.php settings bgl-sentiments-bridge evolve_npc_sentiments=false`) to disable the worker completely while keeping prompt injection active. Zero custom tables or schema changes — CHIM core can pick up directly from the latest `core_npc_sentiment_snapshot` cursor with zero migration.
+- **Mind Poisoning `0.2.0-beta.2` coexistence (`v0.3.1`):** acquires CHIM Core's shared `SentimentWorker::NAME` advisory lock per source NPC (keeping pair-level backoff on `bgl-sentiments-bridge:npc-sentiments`), stamps `state.bsb_evaluated = true` and preserves `mp_applied_ids` / `mp_applied_deltas`, and skips `plugin.mind-poisoning.*` events (such as `plugin.mind-poisoning.solo_reflection`). When running both plugins together, turn off Mind Poisoning's **Inject NPC Feelings In Prompt** setting so `<sentiments_bridge>` is the single NPC→NPC prompt renderer.
 - **Fails quiet:** guards hook and DB calls with `class_exists()` and `try / catch (Throwable)`, and records only exception class names in `core_worker_unit`.
 
 ## What it does not do
