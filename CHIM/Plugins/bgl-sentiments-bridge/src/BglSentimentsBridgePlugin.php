@@ -1,8 +1,9 @@
 <?php
 
 /**
- * Injects live CHIM 4 17-dimension Sentiments (NPC-to-player and strongest NPC-to-NPC ties)
- * into Background Life thought and conversation prompts without patching CHIM 4 core.
+ * Injects live CHIM 4 17-dimension Sentiments (NPC-to-player where core omits it, and
+ * present or strongest NPC-to-NPC ties) into foreground dialogue turns and Background Life
+ * thought and conversation prompts without patching CHIM 4 core.
  */
 declare(strict_types=1);
 
@@ -18,22 +19,35 @@ use Chim\Managers\PluginManager\Api\PluginInterface;
 use Chim\Managers\PluginManager\Api\PluginRegistrar;
 use Chim\Managers\PluginManager\Api\TurnKind;
 use Chim\Managers\PromptManager\PromptManager;
+use Chim\Managers\SentimentManager\SentimentEngine;
 use Chim\Managers\SentimentManager\SentimentManager;
+use Chim\Managers\SentimentManager\SentimentParameters;
 use Throwable;
 
 final class BglSentimentsBridgePlugin implements PluginInterface
 {
-    private const SECTION_NAME = 'bgl_sentiments';
+    private const BGL_SECTION_NAME = 'bgl_sentiments';
+    private const LIVE_SECTION_NAME = 'sentiments_bridge';
     private const MAX_TOTAL_LINES = 6;
-    private const MAX_FEELINGS_PER_NPC = 3;
+    private const MAX_FEELINGS_PER_NPC = 5;
     private const MAX_LABELS_PER_NPC = 3;
     private const NPC_GUIDANCE_LINE = 'Let these feelings colour your thoughts, words, and actions; never name these labels or numbers.';
+    private const DIALOGUE_CONTEXT_TURN_KINDS = [
+        TurnKind::PLAYER,
+        TurnKind::RECHAT,
+        TurnKind::BORED,
+        TurnKind::EVENT_COMMENT,
+        TurnKind::COMPANION,
+        TurnKind::PLUGIN_TURN,
+        TurnKind::BGL_THOUGHT,
+        TurnKind::BGL_CONVERSATION,
+    ];
 
     /** @var array{playthroughId: string, characterId: int, gamets: int, npcName: string}|null */
     private ?array $pendingConversation = null;
 
     /**
-     * Registers Background Life prompt hooks without touching the database.
+     * Registers live dialogue and Background Life prompt hooks without touching the database.
      */
     public function register(PluginRegistrar $registrar): void
     {
@@ -41,7 +55,7 @@ final class BglSentimentsBridgePlugin implements PluginInterface
         $registrar->filter(
             Hooks::DIALOGUE_CONTEXT_SECTIONS,
             fn (ContextSectionsPayload $payload): ContextSectionsPayload => $this->onContextSections($context, $payload),
-            turnKinds: [TurnKind::BGL_THOUGHT, TurnKind::BGL_CONVERSATION],
+            turnKinds: self::DIALOGUE_CONTEXT_TURN_KINDS,
         );
         $registrar->filter(
             Hooks::DIALOGUE_PROMPT_MESSAGES,
@@ -78,9 +92,94 @@ final class BglSentimentsBridgePlugin implements PluginInterface
     }
 
     /**
+     * Resolves live faded vector and labels from a sentiment snapshot row when state['anchor'] exists,
+     * falling back to stored top-level vector/labels for synthetic or fixture rows.
+     *
+     * @param array<string, mixed> $row
+     * @return array{vector: array<string, mixed>, labels: list<mixed>}
+     */
+    public static function resolveRowSentiment(
+        array $row,
+        int $gamets = 0,
+        ?SentimentParameters $parameters = null,
+    ): array {
+        $state = $row['state'] ?? null;
+        if (is_array($state) && is_array($state['anchor'] ?? null) && class_exists(SentimentEngine::class)) {
+            $at = max($gamets, (int) ($row['cursor_gamets'] ?? 0));
+            $vector = SentimentEngine::vectorAt($state, $at, $parameters);
+            $labels = SentimentEngine::labelsAt($state, $at, 0, $parameters);
+
+            return [
+                'vector' => is_array($vector) ? $vector : [],
+                'labels' => is_array($labels) ? array_values($labels) : [],
+            ];
+        }
+
+        return [
+            'vector' => is_array($row['vector'] ?? null) ? $row['vector'] : [],
+            'labels' => is_array($row['labels'] ?? null) ? array_values($row['labels']) : [],
+        ];
+    }
+
+    /**
+     * Collects deduplicated non-creature present NPC names (excluding self) from speaker, nearbyActors, and party.
+     *
+     * @return list<string>
+     */
+    public static function extractPresentActorNames(ContextSectionsPayload $payload, string $npcName): array
+    {
+        $selfKey = mb_strtolower(trim($npcName));
+        $seen = [];
+
+        $addName = static function (mixed $raw) use (&$seen, $selfKey): void {
+            if (!is_string($raw)) {
+                return;
+            }
+            $trimmed = trim($raw);
+            if ($trimmed === '') {
+                return;
+            }
+            $key = mb_strtolower($trimmed);
+            if ($key === $selfKey || isset($seen[$key])) {
+                return;
+            }
+            $seen[$key] = $trimmed;
+        };
+
+        $turnKind = $payload->turnKind();
+        if ($turnKind === TurnKind::RECHAT || ($payload->speakerCharacterId !== null && $payload->speakerCharacterId > 0)) {
+            $addName($payload->speakerName);
+        }
+
+        $nearbyActors = $payload->sections['nearbyActors'] ?? null;
+        if (is_array($nearbyActors)) {
+            foreach ($nearbyActors as $entry) {
+                if (is_array($entry)) {
+                    if (($entry['is_creature'] ?? false) === true) {
+                        continue;
+                    }
+                    $addName($entry['name'] ?? null);
+                } elseif (is_string($entry)) {
+                    $addName($entry);
+                }
+            }
+        }
+
+        $party = $payload->sections['party'] ?? null;
+        if (is_array($party)) {
+            foreach ($party as $entry) {
+                $addName($entry);
+            }
+        }
+
+        return array_values($seen);
+    }
+
+    /**
      * Formats strongest non-neutral NPC-to-NPC sentiment rows into compact lines without database IDs.
      *
      * @param list<array<string, mixed>> $rows Rows from NpcSentimentDAO::latestTowardNpcs().
+     * @param list<string>|null $allowedTargetNames Optional present-actor whitelist (case-insensitive).
      * @return list<string>
      */
     public static function formatNpcSentimentLines(
@@ -89,12 +188,37 @@ final class BglSentimentsBridgePlugin implements PluginInterface
         int $minFeeling,
         int $maxTargets,
         ?string $priorityPartnerName = null,
+        int $gamets = 0,
+        ?SentimentParameters $parameters = null,
+        ?array $allowedTargetNames = null,
+        ?int $priorityTargetId = null,
+        int $maxFeelingsPerNpc = self::MAX_FEELINGS_PER_NPC,
     ): array {
         if ($maxTargets <= 0) {
             return [];
         }
 
+        $hasPriorityId = $priorityTargetId !== null && $priorityTargetId > 0;
+        $allowedLookup = null;
+        if ($allowedTargetNames !== null) {
+            $allowedLookup = [];
+            foreach ($allowedTargetNames as $name) {
+                if (!is_string($name)) {
+                    continue;
+                }
+                $key = mb_strtolower(trim($name));
+                if ($key !== '') {
+                    $allowedLookup[$key] = true;
+                }
+            }
+            if ($allowedLookup === [] && !$hasPriorityId) {
+                return [];
+            }
+        }
+
+        $selfKey = mb_strtolower(trim($npcName));
         $priorityKey = $priorityPartnerName !== null ? mb_strtolower(trim($priorityPartnerName)) : '';
+        $feelingsCap = max(1, $maxFeelingsPerNpc);
         $candidates = [];
 
         foreach ($rows as $row) {
@@ -102,8 +226,26 @@ final class BglSentimentsBridgePlugin implements PluginInterface
                 continue;
             }
             $targetName = is_string($row['target_name'] ?? null) ? trim($row['target_name']) : '';
-            $rawVector = $row['vector'] ?? null;
-            if ($targetName === '' || !is_array($rawVector) || $rawVector === []) {
+            if ($targetName === '') {
+                continue;
+            }
+            $targetKey = mb_strtolower($targetName);
+            if ($targetKey === $selfKey) {
+                continue;
+            }
+
+            $rawTargetId = $row['target_character_id'] ?? null;
+            $targetId = (is_int($rawTargetId) || is_numeric($rawTargetId)) ? (int) $rawTargetId : null;
+            $isPriority = ($hasPriorityId && $targetId === $priorityTargetId)
+                || ($priorityKey !== '' && $targetKey === $priorityKey);
+
+            if ($allowedLookup !== null && !isset($allowedLookup[$targetKey]) && !$isPriority) {
+                continue;
+            }
+
+            $resolved = self::resolveRowSentiment($row, $gamets, $parameters);
+            $rawVector = $resolved['vector'];
+            if (!is_array($rawVector) || $rawVector === []) {
                 continue;
             }
 
@@ -133,14 +275,14 @@ final class BglSentimentsBridgePlugin implements PluginInterface
                 static fn (array $a, array $b): int => $b['value'] <=> $a['value']
                     ?: strcmp($a['dimension'], $b['dimension'])
             );
-            $topFeelings = array_slice($feelings, 0, self::MAX_FEELINGS_PER_NPC);
+            $topFeelings = array_slice($feelings, 0, $feelingsCap);
             $feelingParts = array_map(
                 static fn (array $entry): string => sprintf('%s %d/100', $entry['dimension'], $entry['value']),
                 $topFeelings
             );
 
             $labelNames = [];
-            $rawLabels = is_array($row['labels'] ?? null) ? $row['labels'] : [];
+            $rawLabels = $resolved['labels'];
             foreach ($rawLabels as $label) {
                 if (!is_array($label)) {
                     continue;
@@ -165,8 +307,8 @@ final class BglSentimentsBridgePlugin implements PluginInterface
 
             $candidates[] = [
                 'targetName' => $targetName,
-                'targetKey' => mb_strtolower($targetName),
-                'isPriority' => $priorityKey !== '' && mb_strtolower($targetName) === $priorityKey ? 1 : 0,
+                'targetKey' => $targetKey,
+                'isPriority' => $isPriority ? 1 : 0,
                 'maxValue' => $maxValue,
                 'sumAboveMin' => $sumAboveMin,
                 'line' => $labelNames !== []
@@ -191,7 +333,7 @@ final class BglSentimentsBridgePlugin implements PluginInterface
     }
 
     /**
-     * Injects sentiment lines directly for BGL_THOUGHT or captures turn metadata for BGL_CONVERSATION.
+     * Injects sentiment lines directly for live dialogue and BGL_THOUGHT, or captures turn metadata for BGL_CONVERSATION.
      */
     private function onContextSections(PluginContext $context, ContextSectionsPayload $payload): ContextSectionsPayload
     {
@@ -224,12 +366,15 @@ final class BglSentimentsBridgePlugin implements PluginInterface
                     $payload->gamets,
                     $npcName,
                     null,
+                    true,
+                    null,
+                    null,
                 );
                 if ($lines === []) {
                     return $payload;
                 }
 
-                return $payload->withPluginSection(self::SECTION_NAME, $lines, 'character');
+                return $payload->withPluginSection(self::BGL_SECTION_NAME, $lines, 'character');
             }
 
             if ($turnKind === TurnKind::BGL_CONVERSATION) {
@@ -242,6 +387,110 @@ final class BglSentimentsBridgePlugin implements PluginInterface
                     'gamets' => $payload->gamets,
                     'npcName' => $npcName,
                 ];
+
+                return $payload;
+            }
+
+            $nearbyOnly = (bool) $context->setting('nearby_only_in_dialogue');
+            $allowedTargets = $nearbyOnly ? self::extractPresentActorNames($payload, $npcName) : null;
+
+            if ($turnKind === TurnKind::PLAYER) {
+                if (!(bool) $context->setting('include_in_player_dialogue')) {
+                    return $payload;
+                }
+                // Core already injects NPC->Player sentiment on TurnKind::PLAYER; inject NPC->NPC only.
+                $lines = $this->buildLines(
+                    $context,
+                    $payload->playthroughId,
+                    $payload->npcCharacterId,
+                    $payload->gamets,
+                    $npcName,
+                    null,
+                    false,
+                    $allowedTargets,
+                    null,
+                );
+                if ($lines === []) {
+                    return $payload;
+                }
+
+                return $payload->withPluginSection(self::LIVE_SECTION_NAME, $lines, 'character');
+            }
+
+            if ($turnKind === TurnKind::RECHAT) {
+                if (!(bool) $context->setting('include_in_rechat')) {
+                    return $payload;
+                }
+                $lines = $this->buildLines(
+                    $context,
+                    $payload->playthroughId,
+                    $payload->npcCharacterId,
+                    $payload->gamets,
+                    $npcName,
+                    $payload->speakerName,
+                    (bool) $context->setting('include_player_in_unprompted_and_rechat'),
+                    $allowedTargets,
+                    $payload->speakerCharacterId,
+                );
+                if ($lines === []) {
+                    return $payload;
+                }
+
+                return $payload->withPluginSection(self::LIVE_SECTION_NAME, $lines, 'character');
+            }
+
+            if ($turnKind === TurnKind::BORED) {
+                if (!(bool) $context->setting('include_in_bored')) {
+                    return $payload;
+                }
+                $priorityName = ($payload->speakerCharacterId !== null && $payload->speakerCharacterId > 0)
+                    ? $payload->speakerName
+                    : null;
+                $lines = $this->buildLines(
+                    $context,
+                    $payload->playthroughId,
+                    $payload->npcCharacterId,
+                    $payload->gamets,
+                    $npcName,
+                    $priorityName,
+                    (bool) $context->setting('include_player_in_unprompted_and_rechat'),
+                    $allowedTargets,
+                    $payload->speakerCharacterId,
+                );
+                if ($lines === []) {
+                    return $payload;
+                }
+
+                return $payload->withPluginSection(self::LIVE_SECTION_NAME, $lines, 'character');
+            }
+
+            if (
+                $turnKind === TurnKind::EVENT_COMMENT
+                || $turnKind === TurnKind::COMPANION
+                || $turnKind === TurnKind::PLUGIN_TURN
+            ) {
+                if (!(bool) $context->setting('include_in_event_and_companion')) {
+                    return $payload;
+                }
+                $priorityName = ($payload->speakerCharacterId !== null && $payload->speakerCharacterId > 0)
+                    ? $payload->speakerName
+                    : null;
+                $lines = $this->buildLines(
+                    $context,
+                    $payload->playthroughId,
+                    $payload->npcCharacterId,
+                    $payload->gamets,
+                    $npcName,
+                    $priorityName,
+                    (bool) $context->setting('include_player_in_unprompted_and_rechat'),
+                    $allowedTargets,
+                    $payload->speakerCharacterId,
+                );
+                if ($lines === []) {
+                    return $payload;
+                }
+
+                return $payload->withPluginSection(self::LIVE_SECTION_NAME, $lines, 'character');
             }
 
             return $payload;
@@ -281,6 +530,9 @@ final class BglSentimentsBridgePlugin implements PluginInterface
                 $pending['gamets'],
                 $pending['npcName'],
                 $secondName,
+                true,
+                null,
+                null,
             );
             if ($lines === []) {
                 return $payload;
@@ -306,6 +558,7 @@ final class BglSentimentsBridgePlugin implements PluginInterface
     /**
      * Builds up to MAX_TOTAL_LINES compact sentiment lines for an NPC, or [] when disabled or empty.
      *
+     * @param list<string>|null $allowedTargetNames
      * @return list<string>
      */
     private function buildLines(
@@ -315,6 +568,9 @@ final class BglSentimentsBridgePlugin implements PluginInterface
         int $gamets,
         string $npcName,
         ?string $priorityPartnerName,
+        bool $includePlayer = true,
+        ?array $allowedTargetNames = null,
+        ?int $priorityTargetId = null,
     ): array {
         if (!class_exists(ConfigManager::class) || !class_exists(SentimentManager::class)) {
             return [];
@@ -326,23 +582,41 @@ final class BglSentimentsBridgePlugin implements PluginInterface
                 return [];
             }
 
+            $parameters = class_exists(SentimentParameters::class)
+                ? SentimentParameters::forCharacter($config, $characterId)
+                : null;
+
             $playerLine = null;
-            $playerNames = SentimentManager::playerNamesFor($playthroughId);
-            $playerName = is_string($playerNames['display'] ?? null) && trim($playerNames['display']) !== ''
-                ? trim($playerNames['display'])
-                : 'Player';
-            $rawPlayer = SentimentManager::promptBlock($config, $playthroughId, $characterId, $gamets, $npcName, $playerName);
-            if (is_string($rawPlayer)) {
-                $normalized = trim(preg_replace('/\s+/u', ' ', $rawPlayer) ?? '');
-                if ($normalized !== '') {
-                    $playerLine = $normalized;
+            if ($includePlayer) {
+                $playerNames = SentimentManager::playerNamesFor($playthroughId);
+                $playerName = is_string($playerNames['display'] ?? null) && trim($playerNames['display']) !== ''
+                    ? trim($playerNames['display'])
+                    : 'Player';
+                $rawPlayer = SentimentManager::promptBlock($config, $playthroughId, $characterId, $gamets, $npcName, $playerName);
+                if (is_string($rawPlayer)) {
+                    $normalized = trim(preg_replace('/\s+/u', ' ', $rawPlayer) ?? '');
+                    if ($normalized !== '') {
+                        $playerLine = $normalized;
+                    }
                 }
             }
 
             $npcLines = [];
-            if ((bool) $context->setting('include_npc_sentiments') && class_exists(NpcSentimentDAO::class)) {
+            $hasPriorityId = $priorityTargetId !== null && $priorityTargetId > 0;
+            $skipNpcRead = $allowedTargetNames !== null && $allowedTargetNames === [] && !$hasPriorityId;
+            if (
+                !$skipNpcRead
+                && (bool) $context->setting('include_npc_sentiments')
+                && class_exists(NpcSentimentDAO::class)
+            ) {
                 $maxNpcTargets = max(0, min(8, (int) $context->setting('max_npc_targets')));
                 $minNpcFeeling = max(15, min(80, (int) $context->setting('min_npc_feeling')));
+                $effectiveMinFeeling = $parameters !== null
+                    ? max($minNpcFeeling, $parameters->promptMinFeeling)
+                    : $minNpcFeeling;
+                $maxFeelingsPerNpc = ($parameters !== null && $parameters->promptFeelings > 0)
+                    ? min(self::MAX_FEELINGS_PER_NPC, $parameters->promptFeelings)
+                    : self::MAX_FEELINGS_PER_NPC;
                 $npcBudget = min($maxNpcTargets, self::MAX_TOTAL_LINES - 1);
                 if ($npcBudget > 0) {
                     try {
@@ -351,9 +625,14 @@ final class BglSentimentsBridgePlugin implements PluginInterface
                             $npcLines = self::formatNpcSentimentLines(
                                 $rows,
                                 $npcName,
-                                $minNpcFeeling,
+                                $effectiveMinFeeling,
                                 $npcBudget,
                                 $priorityPartnerName,
+                                $gamets,
+                                $parameters,
+                                $allowedTargetNames,
+                                $priorityTargetId,
+                                $maxFeelingsPerNpc,
                             );
                         }
                     } catch (Throwable) {
@@ -377,7 +656,7 @@ final class BglSentimentsBridgePlugin implements PluginInterface
     }
 
     /**
-     * Renders lines in the same XML section format used by DialogueTurnHooks::prompt().
+     * Renders BGL lines in the same XML section format used by DialogueTurnHooks::prompt().
      *
      * @param list<string> $lines
      */
@@ -385,7 +664,7 @@ final class BglSentimentsBridgePlugin implements PluginInterface
     {
         if (class_exists(PromptManager::class) && method_exists(PromptManager::class, 'pluginSectionsText')) {
             return PromptManager::pluginSectionsText([
-                ['name' => self::SECTION_NAME, 'after' => 'character', 'lines' => $lines],
+                ['name' => self::BGL_SECTION_NAME, 'after' => 'character', 'lines' => $lines],
             ]);
         }
 
@@ -394,6 +673,6 @@ final class BglSentimentsBridgePlugin implements PluginInterface
             $lines
         );
 
-        return '<' . self::SECTION_NAME . ">\n" . implode("\n", $escaped) . "\n</" . self::SECTION_NAME . '>';
+        return '<' . self::BGL_SECTION_NAME . ">\n" . implode("\n", $escaped) . "\n</" . self::BGL_SECTION_NAME . '>';
     }
 }

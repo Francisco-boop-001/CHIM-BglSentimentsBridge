@@ -2,8 +2,8 @@
     "$schema": "https://raw.githubusercontent.com/Dwemer-Dynamics/CHIM/dev/client/docs/plugins/plugin.schema.json",
     "id": "bgl-sentiments-bridge",
     "name": "BGL Sentiments Bridge",
-    "version": "0.1.1",
-    "description": "Feeds an NPC's live 17-dimension Sentiments (toward the player and other NPCs) into Background Life thoughts and conversations, so offscreen life remembers what live dialogue felt. Pure PHP, no ESP.",
+    "version": "0.2.0",
+    "description": "Feeds an NPC's live 17-dimension Sentiments (toward the player and present or strongest NPCs) into live dialogue (player NPC-to-NPC only, rechat, bored, event_comment, companion, plugin_turn) and Background Life thoughts and conversations without patching CHIM 4 core. Pure PHP, no ESP.",
     "authors": [
         {
             "name": "Francisco-boop-001"
@@ -40,6 +40,42 @@
             "default": true,
             "label": "Inject Into BGL Conversations",
             "group": "Background Life"
+        },
+        "include_in_player_dialogue": {
+            "type": "boolean",
+            "default": true,
+            "label": "Inject Present NPC Sentiments Into Player Dialogue",
+            "group": "Live Dialogue"
+        },
+        "include_in_rechat": {
+            "type": "boolean",
+            "default": true,
+            "label": "Inject Sentiments Into NPC Rechat",
+            "group": "Live Dialogue"
+        },
+        "include_in_bored": {
+            "type": "boolean",
+            "default": true,
+            "label": "Inject Sentiments Into Bored Turns",
+            "group": "Live Dialogue"
+        },
+        "include_in_event_and_companion": {
+            "type": "boolean",
+            "default": true,
+            "label": "Inject Into Event, Companion, And Plugin Turns",
+            "group": "Live Dialogue"
+        },
+        "include_player_in_unprompted_and_rechat": {
+            "type": "boolean",
+            "default": true,
+            "label": "Include Player Sentiment In Rechat And Unprompted Turns",
+            "group": "Live Dialogue"
+        },
+        "nearby_only_in_dialogue": {
+            "type": "boolean",
+            "default": true,
+            "label": "Only Present Actors In Live Dialogue",
+            "group": "Live Dialogue"
         },
         "include_npc_sentiments": {
             "type": "boolean",
