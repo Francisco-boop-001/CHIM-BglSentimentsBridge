@@ -10,6 +10,7 @@ declare(strict_types=1);
 namespace BglSentimentsBridge;
 
 use Chim\Core\DbManager\Dao\NpcSentimentDAO;
+use Chim\Core\DbManager\Database;
 use Chim\Managers\ConfigManager\ConfigManager;
 use Chim\Managers\PluginManager\Api\Hooks;
 use Chim\Managers\PluginManager\Api\Payload\ContextSectionsPayload;
@@ -29,8 +30,45 @@ final class BglSentimentsBridgePlugin implements PluginInterface
     private const BGL_SECTION_NAME = 'bgl_sentiments';
     private const LIVE_SECTION_NAME = 'sentiments_bridge';
     private const MAX_TOTAL_LINES = 6;
-    private const MAX_FEELINGS_PER_NPC = 5;
-    private const MAX_LABELS_PER_NPC = 3;
+    private const DEFAULT_MAX_FEELINGS_PER_NPC = 8;
+    private const MAX_FEELINGS_CAP = 17;
+    private const MAX_LABELS_PER_NPC = 6;
+    /** @var array<string, int> High-salience romantic, hostile, betrayal, and intense labels shown first. */
+    private const LABEL_PRIORITY_TIERS = [
+        'lover' => 3,
+        'romantic attachment' => 3,
+        'crush' => 3,
+        'secret admirer' => 3,
+        'shared intimacy' => 3,
+        'bedmate' => 3,
+        'ex-lover' => 3,
+        'nemesis' => 3,
+        'enemy' => 3,
+        'foe' => 3,
+        'traitor' => 3,
+        'betrayed' => 3,
+        'estranged' => 3,
+        'rival' => 3,
+        'obsessed' => 3,
+        'enthralled' => 3,
+        'fanatical' => 3,
+        'familial' => 2,
+        'family-like' => 2,
+        'best friend' => 2,
+        'confidant' => 2,
+        'mentor' => 2,
+        'student' => 2,
+        'former master' => 2,
+        'former student' => 2,
+        'accomplice' => 2,
+        'indebted' => 2,
+        'hirer' => 2,
+        'patron' => 2,
+        'servant' => 2,
+        'client' => 2,
+        'colleague' => 2,
+        'professional' => 2,
+    ];
     private const NPC_GUIDANCE_LINE = 'Let these feelings colour your thoughts, words, and actions; never name these labels or numbers.';
     private const DIALOGUE_CONTEXT_TURN_KINDS = [
         TurnKind::PLAYER,
@@ -176,6 +214,57 @@ final class BglSentimentsBridgePlugin implements PluginInterface
     }
 
     /**
+     * Evaluates a core_dialogue_request row to tell whether CHIM 4 core skipped NPC-to-player sentiment on TurnKind::PLAYER.
+     *
+     * @param array<string, mixed>|null $row
+     */
+    public static function evaluateCoreSkippedPlayerRow(?array $row): bool
+    {
+        if ($row === null) {
+            return false;
+        }
+        if (($row['input_mode'] ?? null) === 'continue') {
+            return true;
+        }
+        if (trim((string) ($row['obs'] ?? '')) !== '') {
+            return true;
+        }
+        $rawBook = $row['book'] ?? null;
+        if ($rawBook !== null) {
+            $bookText = trim((string) $rawBook);
+            if ($bookText !== '' && strtolower($bookText) !== 'null' && $bookText !== '{}' && $bookText !== '[]') {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * Looks up the newest core_dialogue_request row for a chain to detect continue/observation/book turns.
+     * Fails safe to false so standard player turns never duplicate core's NPC-to-player sentiment block.
+     */
+    private static function coreSkippedPlayerSentiment(?string $chainId): bool
+    {
+        $trimmed = trim((string) ($chainId ?? ''));
+        if ($trimmed === '' || !class_exists(Database::class)) {
+            return false;
+        }
+
+        try {
+            $row = Database::getEntityManager()->getConnection()->fetchAssociative(
+                "SELECT input_mode, request_payload->'dialogue'->>'observation' AS obs, request_payload->'book' AS book "
+                . 'FROM core_dialogue_request WHERE chain_id = :chainId ORDER BY id DESC LIMIT 1',
+                ['chainId' => $trimmed]
+            );
+
+            return self::evaluateCoreSkippedPlayerRow(is_array($row) ? $row : null);
+        } catch (Throwable) {
+            return false;
+        }
+    }
+
+    /**
      * Formats strongest non-neutral NPC-to-NPC sentiment rows into compact lines without database IDs.
      *
      * @param list<array<string, mixed>> $rows Rows from NpcSentimentDAO::latestTowardNpcs().
@@ -192,7 +281,7 @@ final class BglSentimentsBridgePlugin implements PluginInterface
         ?SentimentParameters $parameters = null,
         ?array $allowedTargetNames = null,
         ?int $priorityTargetId = null,
-        int $maxFeelingsPerNpc = self::MAX_FEELINGS_PER_NPC,
+        int $maxFeelingsPerNpc = self::DEFAULT_MAX_FEELINGS_PER_NPC,
     ): array {
         if ($maxTargets <= 0) {
             return [];
@@ -281,9 +370,9 @@ final class BglSentimentsBridgePlugin implements PluginInterface
                 $topFeelings
             );
 
-            $labelNames = [];
+            $labelEntries = [];
             $rawLabels = $resolved['labels'];
-            foreach ($rawLabels as $label) {
+            foreach ($rawLabels as $labelIndex => $label) {
                 if (!is_array($label)) {
                     continue;
                 }
@@ -297,8 +386,25 @@ final class BglSentimentsBridgePlugin implements PluginInterface
                     $type === '' || $displayName === $type => $displayName,
                     default => "{$displayName} ({$type})",
                 };
-                if (!in_array($formatted, $labelNames, true)) {
-                    $labelNames[] = $formatted;
+                $strength = is_numeric($label['strength'] ?? null) ? (int) $label['strength'] : 0;
+                $tierKey = strtolower($type !== '' ? $type : $displayName);
+                $labelEntries[] = [
+                    'formatted' => $formatted,
+                    'tier' => self::LABEL_PRIORITY_TIERS[$tierKey] ?? 1,
+                    'strength' => $strength,
+                    'index' => (int) $labelIndex,
+                ];
+            }
+            usort(
+                $labelEntries,
+                static fn (array $a, array $b): int => $b['tier'] <=> $a['tier']
+                    ?: $b['strength'] <=> $a['strength']
+                    ?: $a['index'] <=> $b['index']
+            );
+            $labelNames = [];
+            foreach ($labelEntries as $entry) {
+                if (!in_array($entry['formatted'], $labelNames, true)) {
+                    $labelNames[] = $entry['formatted'];
                 }
                 if (count($labelNames) >= self::MAX_LABELS_PER_NPC) {
                     break;
@@ -398,7 +504,10 @@ final class BglSentimentsBridgePlugin implements PluginInterface
                 if (!(bool) $context->setting('include_in_player_dialogue')) {
                     return $payload;
                 }
-                // Core already injects NPC->Player sentiment on TurnKind::PLAYER; inject NPC->NPC only.
+                // Core injects NPC->Player sentiment on standard TurnKind::PLAYER turns, but skips it on
+                // continue/observation/book turns; re-inject only when core skipped it (fail-safe false).
+                $includePlayer = (bool) $context->setting('include_player_in_unprompted_and_rechat')
+                    && self::coreSkippedPlayerSentiment($payload->chainId);
                 $lines = $this->buildLines(
                     $context,
                     $payload->playthroughId,
@@ -406,7 +515,7 @@ final class BglSentimentsBridgePlugin implements PluginInterface
                     $payload->gamets,
                     $npcName,
                     null,
-                    false,
+                    $includePlayer,
                     $allowedTargets,
                     null,
                 );
@@ -615,8 +724,8 @@ final class BglSentimentsBridgePlugin implements PluginInterface
                     ? max($minNpcFeeling, $parameters->promptMinFeeling)
                     : $minNpcFeeling;
                 $maxFeelingsPerNpc = ($parameters !== null && $parameters->promptFeelings > 0)
-                    ? min(self::MAX_FEELINGS_PER_NPC, $parameters->promptFeelings)
-                    : self::MAX_FEELINGS_PER_NPC;
+                    ? max(1, min(self::MAX_FEELINGS_CAP, $parameters->promptFeelings))
+                    : self::DEFAULT_MAX_FEELINGS_PER_NPC;
                 $npcBudget = min($maxNpcTargets, self::MAX_TOTAL_LINES - 1);
                 if ($npcBudget > 0) {
                     try {
