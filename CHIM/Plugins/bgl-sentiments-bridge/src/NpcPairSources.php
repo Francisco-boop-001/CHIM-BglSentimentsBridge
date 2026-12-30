@@ -8,8 +8,11 @@ declare(strict_types=1);
 
 namespace BglSentimentsBridge;
 
+use Chim\Core\DbManager\Database;
 use Chim\Managers\ContextManager\PhysicalFact;
 use Chim\Managers\SentimentManager\SentimentSources;
+use Closure;
+use Throwable;
 
 final class NpcPairSources
 {
@@ -26,12 +29,19 @@ final class NpcPairSources
         'stormcloak', 'bandit', 'soldier', 'leader', 'merchant', 'blacksmith', 'innkeeper',
     ];
 
+    /** @var array<int, list<array{speaker: string, text: string}>|null> */
+    private array $conversationCache = [];
+
+    /**
+     * @param (Closure(int): (?list<array<string, mixed>>))|null $conversationLoader
+     */
     public function __construct(
         private readonly int $sourceCharacterId,
         private readonly string $sourceName,
         private readonly int $targetCharacterId,
         private readonly string $targetName,
         private readonly bool $evolveFromReflections = true,
+        private readonly ?Closure $conversationLoader = null,
     ) {
     }
 
@@ -113,6 +123,29 @@ final class NpcPairSources
     }
 
     /**
+     * Returns all distinct positive integer character IDs with role === 'speaker', preserving order.
+     *
+     * @param list<array<string, mixed>> $present
+     * @return list<int>
+     */
+    public static function speakerIds(array $present): array
+    {
+        $ids = [];
+        foreach ($present as $entry) {
+            if (!is_array($entry) || ($entry['role'] ?? null) !== 'speaker') {
+                continue;
+            }
+            $cid = $entry['character_id'] ?? null;
+            if (!is_int($cid) || $cid <= 0 || in_array($cid, $ids, true)) {
+                continue;
+            }
+            $ids[] = $cid;
+        }
+
+        return $ids;
+    }
+
+    /**
      * Returns ordered items consumable by SentimentEngine::apply($state, $item, $sourceName, $targetName),
      * stopping before the first unsettled dialogue chain involving the target NPC.
      *
@@ -120,19 +153,17 @@ final class NpcPairSources
      * @param list<array<string, mixed>> $diaries Rows of RequestedDiaryDAO::findWrittenAfter(), oldest first.
      * @return list<array<string, mixed>>
      */
-    public function items(array $events, array $diaries, int $now): array
+    public function items(array $events, array $diaries, int $now, ?bool &$waited = null): array
     {
         $chains = [];
         $items = [];
         foreach ($events as $row) {
             $kind = $this->kindOf($row);
             if ($kind === 'line') {
-                $line = $this->line($row);
-                if ($line === null) {
+                $lines = $this->linesFor($row);
+                if ($lines === []) {
                     continue;
                 }
-                $involvesTarget = $line['_involves_target'];
-                unset($line['_involves_target']);
 
                 $chainKey = $row['chain_id'] ?? ('event:' . $row['id']);
                 if (!isset($chains[$chainKey])) {
@@ -140,11 +171,15 @@ final class NpcPairSources
                     $items[] = ['kind' => 'chain', 'lines' => [], 'events' => [], '_has_target' => false];
                 }
                 $item = &$items[$chains[$chainKey]];
-                $item['lines'][] = $line;
-                $item['events'][] = $row;
-                if ($involvesTarget) {
-                    $item['_has_target'] = true;
+                foreach ($lines as $line) {
+                    $involvesTarget = (bool) $line['_involves_target'];
+                    unset($line['_involves_target']);
+                    $item['lines'][] = $line;
+                    if ($involvesTarget) {
+                        $item['_has_target'] = true;
+                    }
                 }
+                $item['events'][] = $row;
                 unset($item);
                 continue;
             }
@@ -223,9 +258,11 @@ final class NpcPairSources
                 <=> [$b['gamets'], $b['gametm'], isset($b['cursor']) && $b['cursor']['type'] === 'diary', $b['order']]
         );
 
+        $waited = false;
         $result = [];
         foreach ($ordered as $item) {
             if ($item['kind'] === 'wait') {
+                $waited = true;
                 break;
             }
             unset($item['events'], $item['order']);
@@ -257,6 +294,168 @@ final class NpcPairSources
             },
             default => 'skip',
         };
+    }
+
+    /**
+     * Expands a spoken event row into one or more SentimentSources-compatible line entries.
+     *
+     * @param array<string, mixed> $row
+     * @return list<array<string, mixed>>
+     */
+    private function linesFor(array $row): array
+    {
+        if (($row['event_type'] ?? null) === 'bgl.conversation') {
+            return $this->conversationLines($row);
+        }
+
+        $one = $this->line($row);
+
+        return $one === null ? [] : [$one];
+    }
+
+    /**
+     * Maps a bgl.conversation row (two participants both marked role='speaker') into per-speaker lines
+     * from core_bgl_conversation.lines so only the source NPC's own lines are scored.
+     * Falls back to payload['text'] if the conversation_id row is missing.
+     *
+     * @param array<string, mixed> $row
+     * @return list<array<string, mixed>>
+     */
+    private function conversationLines(array $row): array
+    {
+        $present = is_array($row['characters_present'] ?? null) ? $row['characters_present'] : [];
+        $speakers = self::speakerIds($present);
+        if (!in_array($this->sourceCharacterId, $speakers, true) || !in_array($this->targetCharacterId, $speakers, true)) {
+            return [];
+        }
+
+        $payload = is_array($row['payload'] ?? null) ? $row['payload'] : [];
+        $convId = isset($payload['conversation_id']) && is_numeric($payload['conversation_id'])
+            ? (int) $payload['conversation_id']
+            : 0;
+        $gamets = (int) ($row['gamets'] ?? 0);
+
+        if ($convId > 0) {
+            $rawLines = $this->loadConversationLines($convId);
+            if ($rawLines !== null && $rawLines !== []) {
+                $mapped = [];
+                foreach ($rawLines as $entry) {
+                    if (!is_array($entry)) {
+                        continue;
+                    }
+                    $lineText = trim((string) ($entry['text'] ?? ''));
+                    if ($lineText === '') {
+                        continue;
+                    }
+                    $lineSpeaker = trim((string) ($entry['speaker'] ?? ''));
+                    $isSource = $this->isSourceSpeakerName($lineSpeaker);
+                    $mapped[] = [
+                        'speaker' => $isSource ? $this->sourceName : ($lineSpeaker !== '' ? $lineSpeaker : $this->targetName),
+                        'listener' => $isSource ? $this->targetName : $this->sourceName,
+                        'text' => $lineText,
+                        'mood' => null,
+                        'intensity' => null,
+                        // Score only the evaluated NPC's own lines; treat partner lines as context_only history.
+                        'by_npc' => $isSource,
+                        'to_player' => $isSource,
+                        'voice' => false,
+                        'context' => 'Real NPC-to-NPC conversation.',
+                        'gamets' => $gamets,
+                        '_involves_target' => true,
+                    ];
+                }
+                if ($mapped !== []) {
+                    return $mapped;
+                }
+            }
+        }
+
+        // Fallback when conversation_id is missing or the core_bgl_conversation row cannot be read.
+        $text = trim((string) ($payload['text'] ?? ''));
+        if ($text === '') {
+            return [];
+        }
+
+        return [[
+            'speaker' => $this->sourceName,
+            'listener' => $this->targetName,
+            'text' => $text,
+            'mood' => null,
+            'intensity' => null,
+            'by_npc' => true,
+            'to_player' => true,
+            'voice' => false,
+            'context' => 'Real NPC-to-NPC conversation.',
+            'gamets' => $gamets,
+            '_involves_target' => true,
+        ]];
+    }
+
+    /**
+     * Loads lines from core_bgl_conversation by ID (cached per instance).
+     *
+     * @return list<array<string, mixed>>|null
+     */
+    private function loadConversationLines(int $conversationId): ?array
+    {
+        if (array_key_exists($conversationId, $this->conversationCache)) {
+            return $this->conversationCache[$conversationId];
+        }
+
+        $loaded = null;
+        if ($this->conversationLoader !== null) {
+            $result = ($this->conversationLoader)($conversationId);
+            $loaded = is_array($result) ? array_values($result) : null;
+        } elseif (class_exists(Database::class)) {
+            try {
+                $raw = Database::getEntityManager()->getConnection()->fetchOne(
+                    'SELECT lines FROM core_bgl_conversation WHERE id = ?',
+                    [$conversationId]
+                );
+                if (is_string($raw) && $raw !== '') {
+                    $decoded = json_decode($raw, true);
+                    if (is_array($decoded)) {
+                        $loaded = array_values($decoded);
+                    }
+                } elseif (is_array($raw)) {
+                    $loaded = array_values($raw);
+                }
+            } catch (Throwable) {
+                $loaded = null;
+            }
+        }
+
+        $this->conversationCache[$conversationId] = $loaded;
+
+        return $loaded;
+    }
+
+    /**
+     * Matches a conversation line's speaker label against sourceName vs targetName.
+     */
+    private function isSourceSpeakerName(string $lineSpeaker): bool
+    {
+        $speakerKey = mb_strtolower(trim($lineSpeaker));
+        if ($speakerKey === '') {
+            return false;
+        }
+        $sourceKey = mb_strtolower(trim($this->sourceName));
+        $targetKey = mb_strtolower(trim($this->targetName));
+        if ($speakerKey === $sourceKey) {
+            return true;
+        }
+        if ($speakerKey === $targetKey) {
+            return false;
+        }
+
+        $speakerFirst = mb_strtolower(trim((string) (strtok($lineSpeaker, ' ') ?: $lineSpeaker)));
+        $sourceFirst = mb_strtolower(trim((string) (strtok($this->sourceName, ' ') ?: $this->sourceName)));
+        $targetFirst = mb_strtolower(trim((string) (strtok($this->targetName, ' ') ?: $this->targetName)));
+        if ($speakerFirst !== '' && $speakerFirst === $sourceFirst && $speakerFirst !== $targetFirst) {
+            return true;
+        }
+
+        return false;
     }
 
     /**

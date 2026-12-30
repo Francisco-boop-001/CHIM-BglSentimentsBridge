@@ -40,6 +40,8 @@ final class NpcSentimentEvolutionWorker implements WorkerInterface
 
     private const DIRECT_EVENT_SCAN = 1500;
     private const REFLECTION_SCAN = 500;
+    private const MAX_SCAN_PAGES = 20;
+    private const MIN_SCAN_CAP = 20;
 
     /**
      * Never touches the database here; WorkerRegistry::create() runs before Database::boot().
@@ -129,49 +131,218 @@ final class NpcSentimentEvolutionWorker implements WorkerInterface
         $evaluator = new SentimentEvaluator($driver, $this->cache);
         $report = new WorkerReport(self::NAME);
         $waiting = WorkerUnit::findWaitingKeys(self::UNIT_NAMESPACE);
-        $attempted = 0;
 
-        foreach ($pending as $pair) {
-            if ($attempted >= $maxPairsPerRun || $limits->reached($attempted) || $limits->stopRequested()) {
-                break;
-            }
-            $remaining = $budget === null ? null : SentimentWorker::remainingBudget($config);
-            $pairLimit = $remaining === null ? $maxEvaluationsPerPair : min($maxEvaluationsPerPair, $remaining);
-            if ($pairLimit <= 0) {
-                break;
-            }
+        $deferred = self::dispatchPairs(
+            $pending,
+            $limits,
+            $maxPairsPerRun,
+            static function () use ($budget, $config, $maxEvaluationsPerPair): int {
+                $remaining = $budget === null ? null : SentimentWorker::remainingBudget($config);
 
-            $sourceId = $pair['source_id'];
-            $targetId = $pair['target_id'];
-            $unitKey = "{$sourceId}:{$targetId}";
-            if (in_array($unitKey, $waiting, true) || !WorkerUnit::tryLock(SentimentWorker::NAME, $sourceId)) {
-                $report->unitsSkipped++;
-                continue;
-            }
-
-            try {
-                $attempted++;
-                $done = $this->runPair($playthroughId, $sourceId, $targetId, $evaluator, $config, $pairLimit, $evolveFromReflections);
-                if ($done) {
-                    $report->unitsDone++;
-                } else {
-                    $report->unitsSkipped++;
+                return $remaining === null ? $maxEvaluationsPerPair : min($maxEvaluationsPerPair, $remaining);
+            },
+            function (array $pair, int $pairLimit) use ($playthroughId, $evaluator, $config, $evolveFromReflections, $waiting): bool {
+                $sourceId = $pair['source_id'];
+                $targetId = $pair['target_id'];
+                $unitKey = "{$sourceId}:{$targetId}";
+                if (in_array($unitKey, $waiting, true) || !WorkerUnit::tryLock(SentimentWorker::NAME, $sourceId)) {
+                    return false;
                 }
-                WorkerUnit::clear(self::UNIT_NAMESPACE, $unitKey);
-            } catch (ModelDeferred) {
-                return $report->deferred();
-            } catch (Throwable $exception) {
-                // Only the class name is recorded: provider or SQL errors may contain dialogue text.
-                WorkerUnit::recordFailure(self::UNIT_NAMESPACE, $unitKey, $exception::class);
-                $report->addFailure("pair {$unitKey}", $exception::class);
-            } finally {
-                WorkerUnit::unlock(SentimentWorker::NAME, $sourceId);
-            }
+
+                try {
+                    $done = $this->runPair($playthroughId, $sourceId, $targetId, $evaluator, $config, $pairLimit, $evolveFromReflections);
+                    WorkerUnit::clear(self::UNIT_NAMESPACE, $unitKey);
+
+                    return $done;
+                } catch (ModelDeferred $exception) {
+                    throw $exception;
+                } catch (Throwable $exception) {
+                    // Only the class name is recorded: provider or SQL errors may contain dialogue text.
+                    WorkerUnit::recordFailure(self::UNIT_NAMESPACE, $unitKey, $exception::class);
+                    throw $exception;
+                } finally {
+                    WorkerUnit::unlock(SentimentWorker::NAME, $sourceId);
+                }
+            },
+            $report,
+        );
+        if ($deferred) {
+            return $report->deferred();
         }
 
         $remainingPending = count($this->pendingPairs($playthroughId, $config));
 
         return $report->finish(max(0, $remainingPending - count($waiting)));
+    }
+
+    /**
+     * Dispatches pending pairs without letting no-op skips starve actionable pairs under WorkerLimits.
+     *
+     * @param list<array{source_id: int, target_id: int, is_direct?: bool, last_snapshot_id?: int}> $pending
+     * @param Closure(): int $pairLimitFor
+     * @param Closure(array{source_id: int, target_id: int, is_direct?: bool, last_snapshot_id?: int}, int): bool $executePair
+     * @return bool True when a pair threw ModelDeferred and the run must return deferred().
+     */
+    public static function dispatchPairs(
+        array $pending,
+        WorkerLimits $limits,
+        int $maxPairsPerRun,
+        Closure $pairLimitFor,
+        Closure $executePair,
+        WorkerReport $report,
+    ): bool {
+        $maxScanPerRun = max($maxPairsPerRun * 3, self::MIN_SCAN_CAP);
+        $scanned = 0;
+
+        foreach ($pending as $pair) {
+            $processed = $report->unitsDone + $report->unitsFailed;
+            if ($processed >= $maxPairsPerRun || $scanned >= $maxScanPerRun || $limits->reached($processed) || $limits->stopRequested()) {
+                break;
+            }
+            $pairLimit = $pairLimitFor();
+            if ($pairLimit <= 0) {
+                break;
+            }
+            $scanned++;
+
+            try {
+                if ($executePair($pair, $pairLimit)) {
+                    $report->unitsDone++;
+                } else {
+                    $report->unitsSkipped++;
+                }
+            } catch (ModelDeferred) {
+                return true;
+            } catch (Throwable $exception) {
+                $sourceId = (int) ($pair['source_id'] ?? 0);
+                $targetId = (int) ($pair['target_id'] ?? 0);
+                $report->addFailure("pair {$sourceId}:{$targetId}", $exception::class);
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * Paginates past non-matching historical event/diary batches until an actionable item or wait is found.
+     *
+     * Never writes or mutates anything and stops immediately when an unsettled target chain is hit or
+     * when the cursor stops advancing.
+     *
+     * @param array<string, mixed> $state
+     * @param Closure(array{event: array{id: int, gamets: int, gametm: int}, diary: array{id: int, gamets: int, gametm: int}}): array{events?: list<array<string, mixed>>, diaries?: list<array<string, mixed>>} $fetchPage
+     * @return array{state: array<string, mixed>, items: list<array<string, mixed>>}|null
+     */
+    public static function collectActionablePage(
+        array $state,
+        NpcPairSources $sources,
+        int $now,
+        Closure $fetchPage,
+        int $maxPages = self::MAX_SCAN_PAGES,
+    ): ?array {
+        $cursor = self::normalizeCursor($state['cursor'] ?? null);
+        $limit = max(1, $maxPages);
+
+        for ($page = 0; $page < $limit; $page++) {
+            $batch = $fetchPage($cursor);
+            $events = is_array($batch['events'] ?? null) ? $batch['events'] : [];
+            $diaries = is_array($batch['diaries'] ?? null) ? $batch['diaries'] : [];
+            if ($events === [] && $diaries === []) {
+                return null;
+            }
+
+            $waited = false;
+            $items = $sources->items($events, $diaries, $now, $waited);
+            if (NpcPairSources::hasActionableItems($items)) {
+                $workingState = $state;
+                $workingState['cursor'] = $cursor;
+
+                return ['state' => $workingState, 'items' => $items];
+            }
+            if ($waited) {
+                return null;
+            }
+
+            $nextCursor = self::advanceCursor($cursor, $events, $diaries);
+            if ($nextCursor === $cursor) {
+                return null;
+            }
+            $cursor = $nextCursor;
+        }
+
+        return null;
+    }
+
+    /**
+     * Normalizes a state cursor into strict integer event/diary tuples.
+     *
+     * @return array{event: array{id: int, gamets: int, gametm: int}, diary: array{id: int, gamets: int, gametm: int}}
+     */
+    private static function normalizeCursor(mixed $cursor): array
+    {
+        $ev = is_array($cursor) && is_array($cursor['event'] ?? null) ? $cursor['event'] : [];
+        $di = is_array($cursor) && is_array($cursor['diary'] ?? null) ? $cursor['diary'] : [];
+
+        return [
+            'event' => [
+                'id' => (int) ($ev['id'] ?? 0),
+                'gamets' => (int) ($ev['gamets'] ?? 0),
+                'gametm' => (int) ($ev['gametm'] ?? 0),
+            ],
+            'diary' => [
+                'id' => (int) ($di['id'] ?? 0),
+                'gamets' => (int) ($di['gamets'] ?? 0),
+                'gametm' => (int) ($di['gametm'] ?? 0),
+            ],
+        ];
+    }
+
+    /**
+     * Advances each stream cursor strictly to the last row actually kept in that stream.
+     *
+     * @param array{event: array{id: int, gamets: int, gametm: int}, diary: array{id: int, gamets: int, gametm: int}} $cursor
+     * @param list<array<string, mixed>> $events
+     * @param list<array<string, mixed>> $diaries
+     * @return array{event: array{id: int, gamets: int, gametm: int}, diary: array{id: int, gamets: int, gametm: int}}
+     */
+    private static function advanceCursor(array $cursor, array $events, array $diaries): array
+    {
+        $next = $cursor;
+        if ($events !== []) {
+            $last = $events[array_key_last($events)];
+            $candidate = [
+                'id' => (int) ($last['id'] ?? 0),
+                'gamets' => (int) ($last['gamets'] ?? 0),
+                'gametm' => (int) ($last['gametm'] ?? 0),
+            ];
+            if (self::cursorAfter($candidate, $next['event'])) {
+                $next['event'] = $candidate;
+            }
+        }
+        if ($diaries !== []) {
+            $last = $diaries[array_key_last($diaries)];
+            $candidate = [
+                'id' => (int) ($last['id'] ?? 0),
+                'gamets' => (int) ($last['gamets'] ?? 0),
+                'gametm' => (int) ($last['gametm'] ?? 0),
+            ];
+            if (self::cursorAfter($candidate, $next['diary'])) {
+                $next['diary'] = $candidate;
+            }
+        }
+
+        return $next;
+    }
+
+    /**
+     * Checks strict (gamets, gametm, id) ordering matching core DAO queries.
+     *
+     * @param array{id: int, gamets: int, gametm: int} $a
+     * @param array{id: int, gamets: int, gametm: int} $b
+     */
+    private static function cursorAfter(array $a, array $b): bool
+    {
+        return [$a['gamets'], $a['gametm'], $a['id']] > [$b['gamets'], $b['gametm'], $b['id']];
     }
 
     /**
@@ -195,27 +366,27 @@ final class NpcSentimentEvolutionWorker implements WorkerInterface
         int $pairLimit,
         bool $evolveFromReflections,
     ): bool {
-        $captured = Playthrough::captureWorkerControl(static function (array $control) use ($playthroughId, $sourceId, $targetId, $config): ?array {
+        $sourceName = Npc::findByCharacterId($sourceId)?->getCanonicalName() ?: "NPC #{$sourceId}";
+        $targetName = Npc::findByCharacterId($targetId)?->getCanonicalName() ?: "NPC #{$targetId}";
+        $now = ($this->clock ?? time(...))();
+        $sources = new NpcPairSources($sourceId, $sourceName, $targetId, $targetName, $evolveFromReflections);
+
+        $captured = Playthrough::captureWorkerControl(static function (array $control) use ($playthroughId, $sourceId, $targetId, $config, $sources, $now): ?array {
             if ($control['playthrough_id'] !== $playthroughId) {
                 return null;
             }
             $snapshot = NpcSentimentDAO::latest($playthroughId, $sourceId, $targetId);
             $state = $snapshot['state'] ?? SentimentEngine::initialState(SentimentManager::backfillStart($config, $playthroughId));
 
-            return ['state' => $state] + SentimentWorker::inputsAfter($playthroughId, $sourceId, $state['cursor']);
+            return self::collectActionablePage(
+                $state,
+                $sources,
+                $now,
+                static fn (array $cursor): array => SentimentWorker::inputsAfter($playthroughId, $sourceId, $cursor),
+            );
         });
         $input = $captured['input'] ?? null;
-        if (!is_array($input)) {
-            return false;
-        }
-
-        $sourceName = Npc::findByCharacterId($sourceId)?->getCanonicalName() ?: "NPC #{$sourceId}";
-        $targetName = Npc::findByCharacterId($targetId)?->getCanonicalName() ?: "NPC #{$targetId}";
-        $now = ($this->clock ?? time(...))();
-        $items = (new NpcPairSources($sourceId, $sourceName, $targetId, $targetName, $evolveFromReflections))
-            ->items($input['events'], $input['diaries'], $now);
-
-        if (!NpcPairSources::hasActionableItems($items)) {
+        if (!is_array($input) || !is_array($input['items'] ?? null)) {
             return false;
         }
 
@@ -224,7 +395,7 @@ final class NpcSentimentEvolutionWorker implements WorkerInterface
             new SentimentEngine($evaluator, $parameters),
             $evaluator,
             $input['state'],
-            $items,
+            $input['items'],
             $sourceName,
             $targetName,
             $pairLimit
@@ -399,6 +570,15 @@ final class NpcSentimentEvolutionWorker implements WorkerInterface
                 $chainKey = $row['chain_id'] ?? ('event:' . $row['id']);
                 $recorded = $chainLatestRecorded[$chainKey] ?? 0;
                 if ($recorded > 0 && $now - $recorded < NpcPairSources::SETTLE_SECONDS) {
+                    continue;
+                }
+                if ($type === 'bgl.conversation') {
+                    // CHIM records both bgl.conversation participants with role='speaker' and no listener.
+                    $speakers = NpcPairSources::speakerIds($present);
+                    if (count($speakers) === 2 && $speakers[0] !== $speakers[1]) {
+                        $admitDirect($speakers[0], $speakers[1], $evKey);
+                        $admitDirect($speakers[1], $speakers[0], $evKey);
+                    }
                     continue;
                 }
                 $speaker = NpcPairSources::side($present, 'speaker');
